@@ -75,12 +75,19 @@ pub(crate) fn clean_partial(cx: &Context) -> Result<()> {
         return Ok(());
     }
 
+    let (archived, _) = crate::report::archived_workspace_objects(&cx.ws);
     let roots =
         [Some(&cx.ws.target_dir), cx.ws.build_dir.as_ref().filter(|d| *d != &cx.ws.target_dir)];
     for root in roots.into_iter().flatten() {
         for target in std::iter::once("").chain(cx.target_dir_name()) {
             let dir = root.join(target).join(cx.profile_dir_name());
-            clean_other_layout(&cx.ws, &dir, &cx.args.dep_coverage, cx.args.verbose > 1)?;
+            clean_other_layout(
+                &cx.ws,
+                &dir,
+                &cx.args.dep_coverage,
+                &archived,
+                cx.args.verbose > 1,
+            )?;
         }
     }
 
@@ -123,6 +130,7 @@ fn clean_ws(
     );
     targets.insert("", Path::new("")); // host profile
 
+    let (archived, bases) = crate::report::archived_workspace_objects(ws);
     let mut profiles = std::collections::BTreeSet::new();
     for root in roots.into_iter().flatten() {
         for entry in WalkDir::new(root).min_depth(1).max_depth(2).into_iter().flatten() {
@@ -140,6 +148,13 @@ fn clean_ws(
                     || path.join(".cargo-build-lock").is_file())
             {
                 profiles.insert((target.to_owned(), profile.to_owned()));
+            } else if root == &ws.target_dir
+                && bases.iter().any(|base| path.strip_prefix(root).unwrap() == Utf8Path::new(base))
+                && archived.iter().any(|object| object.starts_with(path))
+            {
+                // Extracted archives have no Cargo lock files. Only walk real profile dirs
+                // with recorded workspace binaries; archive paths never go to cargo clean.
+                clean_other_layout(ws, path, &[], &archived, verbose != 0)?;
             }
         }
     }
@@ -173,7 +188,7 @@ fn clean_ws(
         }
         for root in roots.into_iter().flatten() {
             let dir = root.join(&target).join(&profile);
-            clean_other_layout(ws, &dir, &[], verbose != 0)?;
+            clean_other_layout(ws, &dir, &[], &archived, verbose != 0)?;
         }
     }
     Ok(())
@@ -189,6 +204,7 @@ fn clean_other_layout(
     ws: &Workspace,
     profile_dir: &Utf8Path,
     dependencies: &[String],
+    archived: &std::collections::BTreeSet<PathBuf>,
     verbose: bool,
 ) -> Result<()> {
     if profile_dir.as_std_path().is_symlink()
@@ -197,9 +213,17 @@ fn clean_other_layout(
         return Ok(());
     }
     let units = CargoUnits::new(ws, profile_dir, dependencies);
+    if !archived.is_empty() {
+        units.remove_objects(profile_dir.as_std_path(), verbose, |p, _| {
+            archived.contains(p) && !p.with_extension("d").is_file()
+        })?;
+    }
     for dir in [profile_dir.join("deps"), profile_dir.join("examples")] {
         units.remove_objects(dir.as_std_path(), verbose, |path, stem| {
-            units.v1_owner(path, stem, dir.ends_with("examples")) == Some(true)
+            units.v1_owner(path, stem, dir.ends_with("examples")).unwrap_or_else(|| {
+                archived.contains(path)
+                    && (split_cargo_hash(stem).is_some() || !path.with_extension("d").is_file())
+            })
         })?;
     }
 
@@ -225,10 +249,14 @@ fn clean_other_layout(
                     continue;
                 }
                 let unit = unit.path();
-                if !unit.join("run").exists() && fs::has_compiler_dep_info(&unit) {
-                    units.remove_objects(&unit.join("out"), verbose, |path, stem| {
-                        units.owns_target(name, unit_target(stem, &unit), path)
-                    })?;
+                if !unit.join("run").exists() {
+                    let compiled = fs::has_compiler_dep_info(&unit);
+                    if compiled || !archived.is_empty() {
+                        units.remove_objects(&unit.join("out"), verbose, |path, stem| {
+                            (compiled && units.owns_target(name, unit_target(stem, &unit), path))
+                                || archived.contains(path)
+                        })?;
+                    }
                 }
             }
         }

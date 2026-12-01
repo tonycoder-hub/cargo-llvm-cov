@@ -428,6 +428,17 @@ impl ArchiveOutputs {
     }
 }
 
+pub(crate) fn archived_workspace_objects(ws: &Workspace) -> (BTreeSet<PathBuf>, Vec<String>) {
+    let Some(archive) = BinariesMetadata::read(&ws.target_dir) else { return Default::default() };
+    let objects = archive
+        .unit_outputs(ws, &ws.target_dir)
+        .binaries
+        .into_iter()
+        .filter_map(|(path, owner)| matches!(owner, ArchiveOwner::Workspace).then_some(path))
+        .collect();
+    (objects, archive.rust_build_meta.base_output_directories)
+}
+
 fn object_files(cx: &Context) -> Result<Vec<OsString>> {
     fn walk_target_dir<'a>(
         cx: &'a Context,
