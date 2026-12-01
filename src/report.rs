@@ -521,7 +521,13 @@ fn object_files(cx: &Context) -> Result<Vec<OsString>> {
             .map(|meta| meta.unit_outputs(&cx.ws, &cx.ws.target_dir))
     };
 
+    let mut foreign_copies = BTreeSet::new();
     for (target_dir, build_dir) in profiles {
+        let fingerprints = crate::clean::CargoUnits::new(
+            &cx.ws,
+            build_dir.as_deref().unwrap_or(&target_dir),
+            &cx.args.dep_coverage,
+        );
         let mut collect = |dir: &Utf8Path, archive: Option<&ArchiveOutputs>| {
             let build = dir.join("build");
             for entry in walk_target_dir(cx, dir, archive) {
@@ -529,8 +535,22 @@ fn object_files(cx: &Context) -> Result<Vec<OsString>> {
                 let name_matches = fs::file_stem_recursive(file)
                     .and_then(OsStr::to_str)
                     .is_some_and(|stem| re.is_match(stem));
-                if !name_matches || !fs::is_object(file, cx.ws.target_is_windows) {
+                if (!name_matches && cx.args.dep_coverage.is_empty())
+                    || !fs::is_object(file, cx.ws.target_is_windows)
+                {
                     continue;
+                }
+                match fingerprints.object_owner(dir, file) {
+                    Some(false) => {
+                        foreign_copies.extend(
+                            fingerprints
+                                .matching(file)
+                                .map(|copy| make_relative(cx, copy).as_os_str().to_owned()),
+                        );
+                        continue;
+                    }
+                    None if !name_matches => continue,
+                    _ => {}
                 }
                 if archive.is_none_or(|a| a.is_coverage_object(cx, file, build.as_std_path())) {
                     files.push(make_relative(cx, file).as_os_str().to_owned());
@@ -546,6 +566,7 @@ fn object_files(cx: &Context) -> Result<Vec<OsString>> {
             collect(&build_dir, None);
         }
     }
+    files.retain(|file| !foreign_copies.contains(file));
 
     if cx.args.doctests {
         for f in glob::glob(
@@ -645,7 +666,7 @@ fn is_v2_layout_unit_dir(unit_dir: &Path, build_dir: &Path) -> bool {
 }
 
 fn pkg_hash_re(cx: &Context) -> Result<RegexVec> {
-    let mut targets = BTreeSet::new();
+    let mut targets: BTreeSet<&str> = cx.args.dep_coverage.iter().map(String::as_str).collect();
     // Do not refer cx.workspace_members.include because it mixes --exclude and --exclude-from-report.
     for &id in &cx.ws.metadata.workspace_members {
         let pkg = &cx.ws.metadata[id];
@@ -656,7 +677,7 @@ fn pkg_hash_re(cx: &Context) -> Result<RegexVec> {
     }
     let mut re = RegexVecBuilder::new("^(lib)?(", ")(-[0-9a-f]+)?$");
     for &t in &targets {
-        re.or(&t.replace('-', "(-|_)"));
+        re.or(&regex::escape(t).replace(r"\-", "(-|_)"));
     }
     re.build()
 }

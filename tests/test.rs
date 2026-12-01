@@ -500,6 +500,12 @@ fn clean_other_layout() {
             }
         }
 
+        // Two packages from different workspaces may use the same crate name in a shared
+        // target directory. Its hash is owned by the other package's v1 fingerprint.
+        let foreign = profile_dir.join(format!("deps/crate1-fedcba9876543210{exe}"));
+        fs::create_dir_all(profile_dir.join(".fingerprint/foreign-fedcba9876543210")).unwrap();
+        fs::copy(&stale[0], &foreign).unwrap();
+
         cargo_llvm_cov("")
             .args(["--color", "never", "--output-path"])
             .arg(output_path)
@@ -510,6 +516,10 @@ fn clean_other_layout() {
 
         normalize_output(output_path, args);
         assert_output(output_path, expected);
+        if RUSTC_MINOR_VERSION >= 100 {
+            // Cargo itself removes v1 artifacts by crate name when using the old layout.
+            assert!(foreign.exists(), "{}", foreign.display());
+        }
         for path in &stale {
             assert!(!path.exists(), "{}", path.display());
         }

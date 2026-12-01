@@ -230,7 +230,7 @@ fn unit_target<'a>(stem: &'a str, unit: &Path) -> &'a str {
         .map_or(stem, |(target, _)| target)
 }
 
-struct CargoUnits<'a> {
+pub(crate) struct CargoUnits<'a> {
     // An explicitly requested dependency can declare targets that cargo metadata --no-deps omits.
     targets: HashMap<&'a str, Option<HashSet<String>>>,
     fingerprints: HashMap<String, (PathBuf, Option<&'a str>)>,
@@ -241,7 +241,7 @@ struct CargoUnits<'a> {
 }
 
 impl<'a> CargoUnits<'a> {
-    fn new(ws: &'a Workspace, profile: &Utf8Path, dependencies: &'a [String]) -> Self {
+    pub(crate) fn new(ws: &'a Workspace, profile: &Utf8Path, dependencies: &'a [String]) -> Self {
         let mut targets = HashMap::new();
         for &id in &ws.metadata.workspace_members {
             let pkg = &ws.metadata[id];
@@ -333,7 +333,35 @@ impl<'a> CargoUnits<'a> {
             .flatten()
     }
 
-    fn matching<'b>(&'b self, primary: &'b Path) -> impl Iterator<Item = &'b Path> {
+    /// Classify regular Cargo unit outputs, leaving files without Cargo metadata to the
+    /// caller's fallback. A selected dependency need not use its package name as its crate name.
+    pub(crate) fn object_owner(&self, profile: &Utf8Path, path: &Path) -> Option<bool> {
+        let dir = path.parent()?;
+        let stem = fs::file_stem_recursive(path)?.to_str()?;
+        if dir.parent() == Some(profile.as_std_path()) {
+            return match dir.file_name()?.to_str()? {
+                "deps" => self.v1_owner(path, stem, false),
+                "examples" => self.v1_owner(path, stem, true),
+                _ => None,
+            };
+        }
+        let unit = dir.parent()?;
+        let pkg = unit.parent()?;
+        let build = pkg.parent()?;
+        if dir.ends_with("out")
+            && build.ends_with("build")
+            && build.parent() == Some(profile.as_std_path())
+        {
+            return Some(self.owns_target(
+                pkg.file_name()?.to_str()?,
+                unit_target(stem, unit),
+                path,
+            ));
+        }
+        None
+    }
+
+    pub(crate) fn matching<'b>(&'b self, primary: &'b Path) -> impl Iterator<Item = &'b Path> {
         let copies = self.copies.get_or_init(|| {
             let mut copies = HashMap::<_, Vec<_>>::new();
             let examples = self.artifact_profile.join("examples");
