@@ -484,6 +484,8 @@ fn clean_other_layout() {
         let profile_dir = target_dir.join("debug");
         let unit_dir = profile_dir.join("build/crate1/0123456789012345");
         fs::create_dir_all(unit_dir.join("fingerprint")).unwrap();
+        fs::write(unit_dir.join("fingerprint/dep-test-lib-crate1"), "").unwrap();
+        fs::create_dir_all(profile_dir.join(".fingerprint/crate1-0123456789012345")).unwrap();
         let stale = [
             profile_dir.join(format!("deps/crate1-0123456789012345{exe}")),
             unit_dir.join(format!("out/crate1-0123456789012345{exe}")),
@@ -512,6 +514,29 @@ fn clean_other_layout() {
             assert!(!path.exists(), "{}", path.display());
         }
     }
+
+    // The report visits every workspace member. An old harness from an unselected member
+    // can contain coverage maps from the selected member when the former depends on it.
+    let workspace_root = test_project(model);
+    let profile = workspace_root.path().join("target/llvm-cov-target/debug");
+    let unit = profile.join("build/crate1/0123456789012345");
+    fs::create_dir_all(unit.join("fingerprint")).unwrap();
+    fs::write(unit.join("fingerprint/dep-test-lib-crate1"), "").unwrap();
+    fs::create_dir_all(unit.join("out")).unwrap();
+    let stale = unit.join(format!("out/crate1-0123456789012345{exe}"));
+    fs::write(
+        profile.parent().unwrap().join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(&stale, b"old harness").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    cargo_llvm_cov("").args(["-p", "member1"]).current_dir(workspace_root.path()).assert_success();
+    assert!(!stale.exists());
 }
 
 #[test]
