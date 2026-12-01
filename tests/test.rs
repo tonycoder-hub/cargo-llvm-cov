@@ -461,6 +461,44 @@ fn clean_ws() {
 
 // https://github.com/taiki-e/cargo-llvm-cov/issues/536
 #[test]
+fn clean_workspace_custom_profile() {
+    let workspace_root = test_project("real1");
+    let target_dir = workspace_root.path().join("target/llvm-cov-target");
+    Command::new(env!("CARGO"))
+        .args(["build", "--lib", "--profile", "custom", "--target", build_context::TARGET])
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .current_dir(workspace_root.path())
+        .assert_success();
+
+    let target = target_dir.join(build_context::TARGET);
+    let unit = Path::new("build/crate1/0123456789abcdef");
+    let stale = target.join("custom").join(unit);
+    let unrelated = target.join("notes").join(unit);
+    let object =
+        Path::new("out/crate1-0123456789abcdef").with_extension(std::env::consts::EXE_EXTENSION);
+    for dir in [&stale, &unrelated] {
+        fs::create_dir_all(dir.join("fingerprint")).unwrap();
+        fs::write(dir.join("fingerprint/dep-test-lib-crate1"), b"").unwrap();
+        fs::create_dir_all(dir.join("out")).unwrap();
+        let object = dir.join(&object);
+        fs::write(&object, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(object, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    cargo_llvm_cov("clean")
+        .arg("--workspace")
+        .env("CARGO_LLVM_COV_TARGET_DIR", &target_dir)
+        .current_dir(workspace_root.path())
+        .assert_success();
+    assert!(!stale.join(&object).exists());
+    assert!(unrelated.join(object).is_file());
+}
+
+#[test]
 fn clean_other_layout() {
     if RUSTC_MINOR_VERSION < 88 {
         return; // 1.88 changed report generation

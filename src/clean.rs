@@ -99,48 +99,81 @@ fn clean_ws(
         return Ok(());
     }
 
-    let mut package_args = Vec::with_capacity(pkg_ids.len() * 2);
+    let mut clean = ws.cargo(verbose);
+    clean.args(["clean", "--target-dir", ws.target_dir.as_str()]);
     for &id in pkg_ids {
-        package_args.push("--package");
-        package_args.push(&ws.metadata[id].name);
+        clean.arg("--package").arg(&*ws.metadata[id].name);
     }
-    let mut args_set = vec![vec![]];
-    if ws.target_dir.join("release").exists() {
-        args_set.push(vec!["--release"]);
+    if let Some(build_dir) = &ws.build_dir {
+        clean.env("CARGO_BUILD_BUILD_DIR", build_dir.as_str());
     }
+    if verbose > 0 {
+        clean.arg(format!("-{}", "v".repeat(verbose as usize)));
+    }
+    options.cargo_args(&mut clean);
+    clean.dir(&ws.metadata.workspace_root);
+
+    let roots = [Some(&ws.target_dir), ws.build_dir.as_ref().filter(|dir| *dir != &ws.target_dir)];
     let target_list = ws.rustc_print("target-list")?;
-    for target in target_list.lines().map(str::trim).filter(|s| !s.is_empty()) {
-        if ws.target_dir.join(target).exists() {
-            args_set.push(vec!["--target", target]);
-        }
-    }
-    for args in args_set {
-        let mut cmd = ws.cargo(verbose);
-        cmd.args(["clean", "--target-dir", ws.target_dir.as_str()]).args(&package_args);
-        if let Some(build_dir) = &ws.build_dir {
-            cmd.env("CARGO_BUILD_BUILD_DIR", build_dir.as_str());
-        }
-        cmd.args(args);
-        if verbose > 0 {
-            cmd.arg(format!("-{}", "v".repeat(verbose as usize)));
-        }
-        options.cargo_args(&mut cmd);
-        cmd.dir(&ws.metadata.workspace_root);
-        if let Err(e) = if verbose > 0 { cmd.run() } else { cmd.run_with_output() } {
-            warn!("{e:#}");
-        }
-    }
-    for dir in [Some(&ws.target_dir), ws.build_dir.as_ref()].into_iter().flatten() {
-        let mut profile_dirs = vec![dir.clone()];
-        for target in target_list.lines().map(str::trim).filter(|s| !s.is_empty()) {
-            if dir.join(target).exists() {
-                profile_dirs.push(dir.join(target));
+    let mut targets: HashMap<_, _> = target_list.lines().map(|t| (t, Path::new(t))).collect();
+    let configured = &ws.target_for_config;
+    targets.insert(
+        configured.triple(),
+        configured.spec_path().unwrap_or_else(|| Path::new(configured.triple())),
+    );
+    targets.insert("", Path::new("")); // host profile
+
+    let mut profiles = std::collections::BTreeSet::new();
+    for root in roots.into_iter().flatten() {
+        for entry in WalkDir::new(root).min_depth(1).max_depth(2).into_iter().flatten() {
+            if !entry.file_type().is_dir() {
+                continue;
+            }
+            let Some(path) = Utf8Path::from_path(entry.path()) else { continue };
+            let parent = path.parent().unwrap();
+            let target = parent.strip_prefix(root).unwrap().as_str();
+            let known_target = targets.contains_key(target);
+            let profile = path.file_name().unwrap();
+            if (known_target || parent.join("CACHEDIR.TAG").is_file())
+                && ((known_target && matches!(profile, "debug" | "release"))
+                    || path.join(".cargo-lock").is_file()
+                    || path.join(".cargo-build-lock").is_file())
+            {
+                profiles.insert((target.to_owned(), profile.to_owned()));
             }
         }
-        for profile_dir in profile_dirs {
-            for profile in ["debug", "release"] {
-                clean_other_layout(ws, &profile_dir.join(profile), &[], verbose != 0)?;
+    }
+    for (target, profile) in profiles {
+        // The other root can contain a symlink at the same relative path.
+        if roots.into_iter().flatten().any(|root| {
+            let dir = root.as_std_path().join(&target);
+            dir.is_symlink() || dir.join(&profile).is_symlink()
+        }) {
+            continue;
+        }
+        // For an unconfigured custom target, Cargo no longer has the JSON spec.
+        if let Some(target_arg) = targets.get(target.as_str()) {
+            let mut cmd = clean.clone();
+            if !target.is_empty() {
+                cmd.arg("--target").arg(*target_arg);
             }
+            if profile != "debug" {
+                cmd.args(["--profile", &profile]);
+                if profile != "release" {
+                    // Cargo clean needs the directory name, even if the manifest no longer
+                    // defines the custom profile that created it.
+                    let name = profile.replace('-', "_").to_uppercase();
+                    cmd.env(format!("CARGO_PROFILE_{name}_INHERITS"), "dev");
+                }
+            }
+            if let Err(e) = if verbose > 0 { cmd.run() } else { cmd.run_with_output() } {
+                warn!("{e:#}");
+                continue;
+            }
+        }
+        for root in roots.into_iter().flatten() {
+            let dir = root.join(&target).join(&profile);
+            clean_other_layout(ws, &dir, &[], verbose != 0)?;
         }
     }
     Ok(())
