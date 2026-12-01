@@ -4,16 +4,15 @@
 // - https://doc.rust-lang.org/nightly/cargo/commands/cargo-clean.html
 // - https://github.com/rust-lang/cargo/blob/0.62.0/src/cargo/ops/cargo_clean.rs
 
-#[cfg(not(unix))]
-use std::io::Read as _;
 use std::{
     cell::OnceCell,
     collections::{HashMap, HashSet},
+    io::Read as _,
     path::{Path, PathBuf},
 };
 
 use anyhow::Result;
-use camino::Utf8Path;
+use camino::{Utf8Path, Utf8PathBuf};
 use walkdir::WalkDir;
 
 use crate::{
@@ -166,7 +165,7 @@ fn clean_other_layout(
     }
     let units = CargoUnits::new(ws, profile_dir, dependencies);
     for dir in [profile_dir.join("deps"), profile_dir.join("examples")] {
-        remove_objects(dir.as_std_path(), verbose, |path, stem| {
+        units.remove_objects(dir.as_std_path(), verbose, |path, stem| {
             units.v1_owner(path, stem, dir.ends_with("examples")) == Some(true)
         })?;
     }
@@ -194,7 +193,7 @@ fn clean_other_layout(
                 }
                 let unit = unit.path();
                 if !unit.join("run").exists() && fs::has_compiler_dep_info(&unit) {
-                    remove_objects(&unit.join("out"), verbose, |path, stem| {
+                    units.remove_objects(&unit.join("out"), verbose, |path, stem| {
                         units.owns_target(name, unit_target(stem, &unit), path)
                     })?;
                 }
@@ -206,7 +205,7 @@ fn clean_other_layout(
             }
             // V1 compilation and execution share build/<package>-<hash>. Leave the
             // execution unit's out directory and all its contents to the build script.
-            remove_objects(&dir, verbose, |path, stem| {
+            units.remove_objects(&dir, verbose, |path, stem| {
                 (stem.starts_with("build-script-") || stem.starts_with("build_script_"))
                     && units.owns_target(pkg, split_cargo_hash(stem).map_or(stem, |(s, _)| s), path)
             })?;
@@ -236,6 +235,9 @@ struct CargoUnits<'a> {
     targets: HashMap<&'a str, Option<HashSet<String>>>,
     fingerprints: HashMap<String, (PathBuf, Option<&'a str>)>,
     unhashed: OnceCell<HashMap<(bool, String), Option<bool>>>,
+    artifact_profile: Utf8PathBuf,
+    // The final artifact may be a hard link or a copy of a primary build output.
+    copies: OnceCell<HashMap<String, Vec<PathBuf>>>,
 }
 
 impl<'a> CargoUnits<'a> {
@@ -259,7 +261,18 @@ impl<'a> CargoUnits<'a> {
                 }
             }
         }
-        Self { targets, fingerprints, unhashed: OnceCell::new() }
+        let artifact_profile = ws
+            .build_dir
+            .as_ref()
+            .and_then(|build| profile.strip_prefix(build).ok())
+            .map_or_else(|| profile.to_owned(), |p| ws.target_dir.join(p));
+        Self {
+            targets,
+            fingerprints,
+            unhashed: OnceCell::new(),
+            artifact_profile,
+            copies: OnceCell::new(),
+        }
     }
 
     fn owns_target(&self, package: &str, stem: &str, path: &Path) -> bool {
@@ -319,24 +332,70 @@ impl<'a> CargoUnits<'a> {
             .copied()
             .flatten()
     }
-}
 
-fn remove_objects(dir: &Path, verbose: bool, owns: impl Fn(&Path, &str) -> bool) -> Result<()> {
-    if dir.is_symlink() {
-        return Ok(());
-    }
-    let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(stem) = fs::file_stem_recursive(&path).and_then(|s| s.to_str()) else {
-            continue;
-        };
-        if !is_possible_object(&path) || !owns(&path, stem) {
-            continue;
+    fn matching<'b>(&'b self, primary: &'b Path) -> impl Iterator<Item = &'b Path> {
+        let copies = self.copies.get_or_init(|| {
+            let mut copies = HashMap::<_, Vec<_>>::new();
+            let examples = self.artifact_profile.join("examples");
+            for dir in [&*self.artifact_profile, &examples] {
+                if dir.as_std_path().is_symlink()
+                    || dir.parent().is_some_and(|p| p.as_std_path().is_symlink())
+                {
+                    continue;
+                }
+                let Ok(entries) = fs::read_dir(dir) else { continue };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.with_extension("d").is_file() && is_possible_object(&path) {
+                        if let Some(stem) = fs::file_stem_recursive(&path).and_then(|s| s.to_str())
+                        {
+                            copies.entry(stem.replace('-', "_")).or_default().push(path);
+                        }
+                    }
+                }
+            }
+            copies
+        });
+        let stem = fs::file_stem_recursive(primary).and_then(|s| s.to_str()).unwrap_or_default();
+        let name = match primary.parent() {
+            Some(out) if out.ends_with("out") => {
+                out.parent().map_or(stem, |unit| unit_target(stem, unit))
+            }
+            _ => split_cargo_hash(stem).map_or(stem, |(name, _)| name),
         }
-        rm_rf(path, verbose)?;
+        .replace('-', "_");
+        copies.get(&name).into_iter().flatten().map(PathBuf::as_path).filter(move |&copy| {
+            copy != primary
+                && copy.extension() == primary.extension()
+                && same_artifact(primary, copy)
+        })
     }
-    Ok(())
+
+    fn remove_objects(
+        &self,
+        dir: &Path,
+        verbose: bool,
+        owns: impl Fn(&Path, &str) -> bool,
+    ) -> Result<()> {
+        if dir.is_symlink() {
+            return Ok(());
+        }
+        let Ok(entries) = fs::read_dir(dir) else { return Ok(()) };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(stem) = fs::file_stem_recursive(&path).and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_possible_object(&path) || !owns(&path, stem) {
+                continue;
+            }
+            for copy in self.matching(&path) {
+                rm_rf(copy, verbose)?;
+            }
+            rm_rf(path, verbose)?;
+        }
+        Ok(())
+    }
 }
 
 fn is_possible_object(path: &Path) -> bool {
@@ -363,6 +422,32 @@ fn is_possible_object(path: &Path) -> bool {
             );
     }
     true
+}
+
+fn same_artifact(primary: &Path, copy: &Path) -> bool {
+    if same_file::is_same_file(primary, copy).unwrap_or(false) {
+        return true;
+    }
+    // Only compare surviving candidates with the same artifact name, extension and size.
+    let (Ok(mut primary), Ok(mut copy)) = (fs::open(primary), fs::open(copy)) else { return false };
+    let (Ok(primary_meta), Ok(copy_meta)) = (primary.metadata(), copy.metadata()) else {
+        return false;
+    };
+    if primary_meta.len() == 0 || primary_meta.len() != copy_meta.len() {
+        return false;
+    }
+    let (mut original, mut candidate) = ([0; 8192], [0; 8192]);
+    while let Ok(count) = primary.read(&mut original) {
+        if count == 0 {
+            return copy.read(&mut candidate).ok() == Some(0);
+        }
+        if copy.read_exact(&mut candidate[..count]).is_err()
+            || original[..count] != candidate[..count]
+        {
+            return false;
+        }
+    }
+    false
 }
 
 fn clean_ws_inner(

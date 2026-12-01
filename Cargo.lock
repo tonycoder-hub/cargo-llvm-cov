@@ -80,6 +80,7 @@ dependencies = [
  "regex",
  "rustc-demangle",
  "ruzstd",
+ "same-file",
  "serde",
  "serde_derive",
  "serde_json",
