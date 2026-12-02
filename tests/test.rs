@@ -888,6 +888,99 @@ fn update_readme() {
     test_helper::doc::sync_command_output_to_markdown(path, "readme-long-help", command, new);
 }
 
+// https://github.com/taiki-e/cargo-llvm-cov/issues/418
+// A nextest archive built in one checkout and reported from another
+// (`--workspace-remap`) must not keep the original absolute source paths.
+#[test]
+fn nextest_archive_workspace_remap_cobertura_paths() {
+    if build_context::HOST == "aarch64-pc-windows-msvc" {
+        // coverage is not supported yet on this host.
+        return;
+    }
+    let origin = test_project("bin_crate");
+    let remapped = test_project("bin_crate");
+    let scratch = tempfile::tempdir().unwrap();
+    let archive = scratch.path().join("tests.tar.zst");
+    let report = scratch.path().join("cobertura.xml");
+
+    cargo_llvm_cov("nextest-archive")
+        .arg("--archive-file")
+        .arg(&archive)
+        .current_dir(origin.path())
+        .assert_success();
+
+    cargo_llvm_cov("nextest")
+        .args(["--cobertura", "--color", "never", "--output-path"])
+        .arg(&report)
+        .arg("--archive-file")
+        .arg(&archive)
+        .arg("--workspace-remap")
+        .arg(remapped.path())
+        .current_dir(remapped.path())
+        .assert_success();
+
+    let xml = fs::read_to_string(&report).unwrap();
+    let origin_root = cargo_metadata_workspace_root(origin.path());
+    let remapped_root = cargo_metadata_workspace_root(remapped.path());
+    assert_ne!(origin_root, remapped_root);
+    assert!(
+        xml.contains(&format!("<source>{remapped_root}</source>")),
+        "expected cobertura <source> to be the remapped workspace {remapped_root}\n{xml}"
+    );
+    assert!(
+        !xml.contains(&origin_root),
+        "cobertura report still contains the archive workspace {origin_root}\n{xml}"
+    );
+    let relative_main =
+        if cfg!(windows) { "filename=\"src\\main.rs\"" } else { "filename=\"src/main.rs\"" };
+    assert!(
+        xml.contains(relative_main),
+        "expected source file names relative to <source> ({relative_main})\n{xml}"
+    );
+    assert!(
+        !xml.contains("tests/test.rs") && !xml.contains("tests\\test.rs"),
+        "integration tests should stay excluded from the report\n{xml}"
+    );
+}
+
+fn cargo_metadata_workspace_root(dir: &Path) -> String {
+    let output = Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version", "1", "--no-deps"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "cargo metadata failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let key = "\"workspace_root\":\"";
+    let start = text.find(key).expect("workspace_root missing") + key.len();
+    let rest = &text[start..];
+    let mut root = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => root.push('\\'),
+                Some('/') => root.push('/'),
+                Some('"') => root.push('"'),
+                Some(other) => {
+                    root.push('\\');
+                    root.push(other);
+                }
+                None => break,
+            }
+        } else if c == '"' {
+            break;
+        } else {
+            root.push(c);
+        }
+    }
+    root
+}
+
 #[test]
 fn workspace_with_bin() {
     if RUSTC_MINOR_VERSION < 88 {

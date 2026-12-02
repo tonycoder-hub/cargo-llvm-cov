@@ -143,6 +143,105 @@ impl CodeCovJsonExport {
     }
 }
 
+/// Replaces a workspace-root prefix in `text`. A following path separator is
+/// required, so `/tmp/test1` does not match `/tmp/test10`.
+#[must_use]
+pub fn remap_workspace_prefix(text: &str, from: &str, to: &str) -> String {
+    let from = trim_path_root(from);
+    let to = trim_path_root(to);
+    if from.is_empty() || from == to || !text.contains(from) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(idx) = rest.find(from) {
+        let end = idx + from.len();
+        let prev_ok = idx == 0 || !is_path_byte(rest.as_bytes()[idx - 1]);
+        let next = rest.as_bytes().get(end).copied();
+        let next_ok = matches!(next, None | Some(b'/' | b'\\'));
+        if prev_ok && next_ok {
+            out.push_str(&rest[..idx]);
+            out.push_str(to);
+            rest = &rest[end..];
+        } else {
+            out.push_str(&rest[..end]);
+            rest = &rest[end..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Rewrites `path` when it is `from` or a file under `from`.
+#[must_use]
+pub fn remap_source_path(path: &str, from: &str, to: &str) -> String {
+    let from = trim_path_root(from);
+    let to = trim_path_root(to);
+    if from.is_empty() || from == to {
+        return path.to_owned();
+    }
+    if path == from {
+        return to.to_owned();
+    }
+    let Some(rest) = path.strip_prefix(from) else {
+        return path.to_owned();
+    };
+    if rest.starts_with('/') || rest.starts_with('\\') {
+        format!("{to}{rest}")
+    } else {
+        path.to_owned()
+    }
+}
+
+fn source_roots_equivalent(from: &str, to: &str) -> bool {
+    trim_path_root(from) == trim_path_root(to)
+}
+
+fn trim_path_root(path: &str) -> &str {
+    let path = path.trim_end_matches(['/', '\\']);
+    if path.is_empty() { "/" } else { path }
+}
+
+fn is_path_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+}
+
+fn remap_filename_fields(value: &mut serde_json::Value, from: &str, to: &str) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                remap_filename_fields(item, from, to);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                if key == "filename" {
+                    if let Some(path) = child.as_str() {
+                        *child = serde_json::Value::String(remap_source_path(path, from, to));
+                    }
+                } else if key == "filenames" {
+                    if let Some(items) = child.as_array_mut() {
+                        for item in items {
+                            if let Some(path) = item.as_str() {
+                                *item =
+                                    serde_json::Value::String(remap_source_path(path, from, to));
+                            } else {
+                                remap_filename_fields(item, from, to);
+                            }
+                        }
+                    }
+                } else {
+                    remap_filename_fields(child, from, to);
+                }
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+}
+
 /// Files -> list of uncovered lines.
 pub type UncoveredLines = BTreeMap<String, Vec<u64>>;
 
@@ -171,6 +270,31 @@ impl LlvmCovJsonExport {
             if let Some(functions) = &mut data.functions {
                 for func in functions {
                     func.name = format!("{:#}", rustc_demangle::demangle(&func.name));
+                }
+            }
+        }
+    }
+
+    /// Rewrites source paths embedded when the binaries were built in `from` so a
+    /// report generated from a relocated workspace (`to`) names the files on disk.
+    pub fn remap_source_paths(&mut self, from: &str, to: &str) {
+        if source_roots_equivalent(from, to) {
+            return;
+        }
+        for data in &mut self.data {
+            for file in &mut data.files {
+                file.filename = remap_source_path(&file.filename, from, to);
+                if let Some(expansions) = &mut file.expansions {
+                    for expansion in expansions {
+                        remap_filename_fields(expansion, from, to);
+                    }
+                }
+            }
+            if let Some(functions) = &mut data.functions {
+                for function in functions {
+                    for filename in &mut function.filenames {
+                        *filename = remap_source_path(filename, from, to);
+                    }
                 }
             }
         }
@@ -712,5 +836,25 @@ mod tests {
         //    covered, which should be presented as a "covered" 11th line.
         // 2) only the last function with missing lines were reported, so 15 and 17 was missing.
         assert_eq!(uncovered_lines, expected);
+    }
+
+    #[test]
+    fn remap_source_path_keeps_sibling_prefixes() {
+        assert_eq!(
+            super::remap_source_path("/tmp/test1/src/lib.rs", "/tmp/test1", "/tmp/test2"),
+            "/tmp/test2/src/lib.rs"
+        );
+        assert_eq!(
+            super::remap_source_path("/tmp/test10/src/lib.rs", "/tmp/test1", "/tmp/test2"),
+            "/tmp/test10/src/lib.rs"
+        );
+        assert_eq!(
+            super::remap_workspace_prefix(
+                "SF:/tmp/test1/src/lib.rs\n",
+                "/tmp/test1/",
+                "/tmp/test2"
+            ),
+            "SF:/tmp/test2/src/lib.rs\n"
+        );
     }
 }

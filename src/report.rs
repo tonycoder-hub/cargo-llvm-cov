@@ -49,11 +49,11 @@ pub(crate) fn generate(cx: &Context) -> Result<()> {
 
     merge_profraw(cx).context("failed to merge profile data")?;
 
-    let object_files = object_files(cx).context("failed to collect object files")?;
-    let ignore_filename_regex = ignore_filename_regex(cx, &object_files)?;
+    let (object_files, archived) = object_files(cx).context("failed to collect object files")?;
+    let ignore_filename_regex = ignore_filename_regex(cx, &object_files, archived.as_ref())?;
     let format = ReportFormat::from_args(&cx.args.report);
     format
-        .generate_report(cx, &object_files, ignore_filename_regex.as_deref())
+        .generate_report(cx, &object_files, ignore_filename_regex.as_deref(), archived.as_ref())
         .context("failed to generate report")?;
 
     if cx.args.report.fail_under_functions.is_some()
@@ -66,9 +66,12 @@ pub(crate) fn generate(cx: &Context) -> Result<()> {
         || cx.args.report.show_missing_lines
     {
         let format = ReportFormat::Json;
-        let json = format
+        let mut json = format
             .get_json(cx, &object_files, ignore_filename_regex.as_ref())
             .context("failed to get json")?;
+        if let Some(archived) = &archived {
+            json.remap_source_paths(archived.root.as_str(), cx.ws.metadata.workspace_root.as_str());
+        }
 
         if let Some(fail_under_functions) = cx.args.report.fail_under_functions {
             // Handle --fail-under-functions.
@@ -255,6 +258,21 @@ struct Binary {
     #[serde(alias = "binary-path")]
     path: String,
 }
+
+/// Workspace recorded in a nextest archive when it is not the workspace the
+/// report is generated from (`--workspace-remap`).
+struct ArchivedWorkspace {
+    root: Utf8PathBuf,
+    target_directory: Option<Utf8PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct ArchivedCargoMetadata {
+    workspace_root: String,
+    #[serde(default)]
+    target_directory: Option<String>,
+}
+
 impl BinariesMetadata {
     fn unit_outputs(&self) -> BTreeSet<PathBuf> {
         // Nextest records absolute test paths and relative non-test paths. Index their
@@ -272,7 +290,7 @@ impl BinariesMetadata {
     }
 }
 
-fn object_files(cx: &Context) -> Result<Vec<OsString>> {
+fn object_files(cx: &Context) -> Result<(Vec<OsString>, Option<ArchivedWorkspace>)> {
     fn walk_target_dir<'a>(
         cx: &'a Context,
         build_script_v1_layout_re: &'a RegexVec,
@@ -366,6 +384,7 @@ fn object_files(cx: &Context) -> Result<Vec<OsString>> {
     let build_dir = cx.ws.build_dir.clone();
     let mut auto_detect_profile = false;
     let mut archive_outputs = None;
+    let mut archived_workspace = None;
     if cx.args.subcommand.read_nextest_archive() {
         // TODO: build-dir
         target_dir.push("target");
@@ -375,14 +394,21 @@ fn object_files(cx: &Context) -> Result<Vec<OsString>> {
         let decoder = ruzstd::decoding::StreamingDecoder::new(file).with_context(read_error)?;
         let mut archive = Archive::new(decoder);
         let mut binaries_metadata = vec![];
+        let mut cargo_metadata = vec![];
         for entry in archive.entries().with_context(read_error)? {
             let mut entry = entry.with_context(read_error)?;
             let path = entry.path()?;
             if path.ends_with("target/nextest/binaries-metadata.json") {
                 entry.read_to_end(&mut binaries_metadata).with_context(read_error)?;
+            } else if path.ends_with("target/nextest/cargo-metadata.json") {
+                entry.read_to_end(&mut cargo_metadata).with_context(read_error)?;
+            }
+            if !binaries_metadata.is_empty() && !cargo_metadata.is_empty() {
                 break;
             }
         }
+        archived_workspace =
+            archived_workspace_from_metadata(&cargo_metadata, &cx.ws.metadata.workspace_root);
         if binaries_metadata.is_empty() {
             bail!("not found binaries-metadata.json in nextest archive {archive_file:?}");
         }
@@ -569,7 +595,32 @@ fn object_files(cx: &Context) -> Result<Vec<OsString>> {
              commands or configs are used",
         );
     }
-    Ok(files)
+    Ok((files, archived_workspace))
+}
+
+fn archived_workspace_from_metadata(
+    cargo_metadata: &[u8],
+    current_root: &Utf8Path,
+) -> Option<ArchivedWorkspace> {
+    if cargo_metadata.is_empty() {
+        return None;
+    }
+    let meta = serde_json::from_slice::<ArchivedCargoMetadata>(cargo_metadata).ok()?;
+    let root = Utf8PathBuf::from(meta.workspace_root);
+    if same_workspace(&root, current_root) {
+        return None;
+    }
+    Some(ArchivedWorkspace { root, target_directory: meta.target_directory.map(Utf8PathBuf::from) })
+}
+
+fn same_workspace(archived: &Utf8Path, current: &Utf8Path) -> bool {
+    if archived == current {
+        return true;
+    }
+    match (archived.canonicalize(), current.canonicalize()) {
+        (Ok(archived), Ok(current)) => archived == current,
+        _ => false,
+    }
 }
 
 /// Returns `true` when `unit_dir` is a v2 build-dir layout unit dir,
@@ -712,6 +763,7 @@ impl ReportFormat {
         cx: &Context,
         object_files: &[OsString],
         ignore_filename_regex: Option<&str>,
+        archived: Option<&ArchivedWorkspace>,
     ) -> Result<()> {
         let mut cmd = cx.process(&cx.llvm_cov);
 
@@ -722,6 +774,17 @@ impl ReportFormat {
         if let Some(ignore_filename_regex) = ignore_filename_regex {
             cmd.arg("-ignore-filename-regex");
             cmd.arg(ignore_filename_regex);
+        }
+        // llvm-cov show looks up sources by the paths stored in the object files.
+        // -path-equivalence does not rewrite exported filenames; those are remapped below.
+        if let Some(archived) = archived {
+            if matches!(self, Self::Text | Self::Html) {
+                let from = archived.root.as_str();
+                let to = cx.ws.metadata.workspace_root.as_str();
+                if !from.contains(',') && !to.contains(',') {
+                    cmd.arg(format!("-path-equivalence={from},{to}"));
+                }
+            }
         }
 
         match self {
@@ -778,7 +841,9 @@ impl ReportFormat {
                 status!("Running", "{cmd}");
             }
             let lcov = cmd.read()?;
-            // Convert to XML
+            let lcov = remap_lcov(lcov, archived, &cx.ws.metadata.workspace_root);
+            // Convert to XML. `workspace_root` becomes the cobertura `<source>` directory;
+            // filenames are made relative to it when they live under that directory.
             let cdata = lcov2cobertura::parse_lines(
                 lcov.as_bytes().lines(),
                 &cx.ws.metadata.workspace_root,
@@ -807,7 +872,8 @@ impl ReportFormat {
                 status!("Running", "{cmd}");
             }
             let cov = cmd.read()?;
-            let cov: LlvmCovJsonExport = serde_json::from_str(&cov)?;
+            let mut cov: LlvmCovJsonExport = serde_json::from_str(&cov)?;
+            remap_json(&mut cov, archived, &cx.ws.metadata.workspace_root);
             let cov = CodeCovJsonExport::from_llvm_cov_json_export(cov, ignore_filename_regex);
             let out = serde_json::to_string(&cov)?;
 
@@ -830,8 +896,16 @@ impl ReportFormat {
             let out = cmd.read()?;
             if self == Self::Json {
                 let mut cov = serde_json::from_str::<LlvmCovJsonExport>(&out)?;
+                remap_json(&mut cov, archived, &cx.ws.metadata.workspace_root);
                 cov.inject(cx.ws.current_manifest.clone());
                 fs::write(output_path, serde_json::to_string(&cov)?)?;
+            } else if self == Self::LCov {
+                fs::write(output_path, remap_lcov(out, archived, &cx.ws.metadata.workspace_root))?;
+            } else if self == Self::Text {
+                fs::write(
+                    output_path,
+                    remap_report_text(&out, archived, &cx.ws.metadata.workspace_root),
+                )?;
             } else {
                 fs::write(output_path, out)?;
             }
@@ -848,10 +922,21 @@ impl ReportFormat {
         if self == Self::Json {
             let out = cmd.read()?;
             let mut cov = serde_json::from_str::<LlvmCovJsonExport>(&out)?;
+            remap_json(&mut cov, archived, &cx.ws.metadata.workspace_root);
             cov.inject(cx.ws.current_manifest.clone());
 
             let mut stdout = BufWriter::new(io::stdout().lock()); // Buffered because it is written many times.
             serde_json::to_writer(&mut stdout, &cov)?;
+            stdout.flush()?;
+        } else if archived.is_some() && matches!(self, Self::LCov | Self::Text) {
+            let out = cmd.read()?;
+            let out = if self == Self::LCov {
+                remap_lcov(out, archived, &cx.ws.metadata.workspace_root)
+            } else {
+                remap_report_text(&out, archived, &cx.ws.metadata.workspace_root)
+            };
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(out.as_bytes())?;
             stdout.flush()?;
         } else {
             cmd.run()?;
@@ -859,6 +944,18 @@ impl ReportFormat {
 
         if matches!(self, Self::Html | Self::Text) {
             if let Some(output_dir) = &cx.args.report.output_dir {
+                if let Some(archived) = archived {
+                    let dir = if self == Self::Html {
+                        output_dir.join("html")
+                    } else {
+                        output_dir.join("text")
+                    };
+                    remap_report_tree(
+                        &dir,
+                        archived.root.as_str(),
+                        cx.ws.metadata.workspace_root.as_str(),
+                    )?;
+                }
                 eprintln!();
                 if self == Self::Html {
                     status!("Finished", "report saved to {}", output_dir.join("html"));
@@ -900,7 +997,86 @@ impl ReportFormat {
     }
 }
 
-fn ignore_filename_regex(cx: &Context, object_files: &[OsString]) -> Result<Option<String>> {
+fn remap_lcov(
+    lcov: String,
+    archived: Option<&ArchivedWorkspace>,
+    current_root: &Utf8Path,
+) -> String {
+    let Some(archived) = archived else {
+        return lcov;
+    };
+    let from = archived.root.as_str();
+    let to = current_root.as_str();
+    let mut out = String::with_capacity(lcov.len());
+    for line in lcov.split_inclusive('\n') {
+        let bare = line.trim_end_matches(['\n', '\r']);
+        if let Some(path) = bare.strip_prefix("SF:") {
+            out.push_str("SF:");
+            out.push_str(&cargo_llvm_cov::json::remap_source_path(path, from, to));
+            out.push_str(&line[bare.len()..]);
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn remap_json(
+    cov: &mut LlvmCovJsonExport,
+    archived: Option<&ArchivedWorkspace>,
+    current_root: &Utf8Path,
+) {
+    if let Some(archived) = archived {
+        cov.remap_source_paths(archived.root.as_str(), current_root.as_str());
+    }
+}
+
+fn remap_report_text(
+    text: &str,
+    archived: Option<&ArchivedWorkspace>,
+    current_root: &Utf8Path,
+) -> String {
+    match archived {
+        Some(archived) => cargo_llvm_cov::json::remap_workspace_prefix(
+            text,
+            archived.root.as_str(),
+            current_root.as_str(),
+        ),
+        None => text.to_owned(),
+    }
+}
+
+fn remap_report_tree(dir: &Utf8Path, from: &str, to: &str) -> Result<()> {
+    if !dir.is_dir() {
+        return Ok(());
+    }
+    for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let text = {
+            let mut file = fs::open(path)?;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            String::from_utf8(bytes)
+        };
+        let Ok(text) = text else {
+            continue;
+        };
+        let remapped = cargo_llvm_cov::json::remap_workspace_prefix(&text, from, to);
+        if remapped != text {
+            fs::write(path, remapped)?;
+        }
+    }
+    Ok(())
+}
+
+fn ignore_filename_regex(
+    cx: &Context,
+    object_files: &[OsString],
+    archived: Option<&ArchivedWorkspace>,
+) -> Result<Option<String>> {
     // On Windows, we should escape the separator.
     const SEPARATOR: &str = if cfg!(windows) { "\\\\" } else { "/" };
 
@@ -960,12 +1136,25 @@ fn ignore_filename_regex(cx: &Context, object_files: &[OsString]) -> Result<Opti
                     r"(^|{SEPARATOR})(rustc{SEPARATOR}{rustc_version}{SEPARATOR}|({dirs}){SEPARATOR}|{test_file}$)"
                 ));
             } else {
-                let workspace_root = regex::escape(cx.ws.metadata.workspace_root.as_str());
+                // Coverage mappings name files from the workspace where the binaries were
+                // built. After `--workspace-remap` that is the archived root, not the
+                // checkout the report is generated from.
+                let root = if let Some(archived) = archived {
+                    archived.root.as_str()
+                } else {
+                    cx.ws.metadata.workspace_root.as_str()
+                };
+                let workspace_root = regex::escape(root);
                 out.push(format!(
                     r"{SEPARATOR}rustc{SEPARATOR}{rustc_version}{SEPARATOR}|^{workspace_root}({SEPARATOR}.*)?{SEPARATOR}(({dirs}){SEPARATOR}|{test_file}$)"
                 ));
             }
             out.push_abs_path(&cx.ws.target_dir);
+            if let Some(target) = archived.and_then(|a| a.target_directory.as_deref()) {
+                if target != cx.ws.target_dir {
+                    out.push_abs_path(target);
+                }
+            }
             if let Some(build_dir) = &cx.ws.build_dir {
                 if *build_dir != cx.ws.target_dir {
                     out.push_abs_path(build_dir);
@@ -989,6 +1178,11 @@ fn ignore_filename_regex(cx: &Context, object_files: &[OsString]) -> Result<Opti
                 if cx.args.remap_path_prefix {
                     let path = path.strip_prefix(&cx.ws.metadata.workspace_root).unwrap_or(&path);
                     out.push_abs_path(path);
+                } else if let Some(archived) = archived {
+                    match path.strip_prefix(&cx.ws.metadata.workspace_root) {
+                        Ok(rel) => out.push_abs_path(archived.root.join(rel)),
+                        Err(_) => out.push_abs_path(path),
+                    }
                 } else {
                     out.push_abs_path(path);
                 }

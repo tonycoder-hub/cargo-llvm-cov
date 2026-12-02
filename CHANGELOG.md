@@ -12,6 +12,8 @@ Note: In this file, do not use the hard wrap in the middle of a sentence for com
 
 ## [Unreleased]
 
+- Fix source file paths in reports when a nextest archive is used from another checkout (`--workspace-remap`). ([#418](https://github.com/taiki-e/cargo-llvm-cov/issues/418))
+
 - Fix an issue with nextest archive and Cargo 1.100's v2 `build-dir` layout. ([#538](https://github.com/taiki-e/cargo-llvm-cov/pull/538), thanks @LucaCappelletti94)
 
 - Fix an issue with `clean --workspace` and Cargo 1.100's v2 `build-dir` layout. ([#537](https://github.com/taiki-e/cargo-llvm-cov/pull/537), thanks @ilgrad)
